@@ -143,10 +143,32 @@ class Tmux:
         return result.stdout.splitlines()
 
     def inside(self):
-        if not os.environ.get('TMUX'):
+        """Whether this process runs in a pane of this server, not just with its TMUX inherited."""
+        tmux, pane = os.environ.get('TMUX'), os.environ.get('TMUX_PANE')
+        if not tmux or not pane:
             return False
-        result = self.run('display-message', '-p', '#{socket_path}', check=False)
-        return result.returncode == 0 and result.stdout.strip() == os.environ['TMUX'].rsplit(',', 2)[0]
+        result = self.run('display-message', '-p', '-t', pane, '#{socket_path}\t#{pane_tty}', check=False)
+        if result.returncode:
+            return False
+        socket, _, tty = result.stdout.rstrip('\n').partition('\t')
+        if socket != tmux.rsplit(',', 2)[0]:
+            return False
+        # Editors such as Zed hand the environment of the shell that launched them to their
+        # own terminals, so TMUX can name a live pane that is not this terminal.
+        terminals = {os.ttyname(fd) for fd in (0, 1, 2) if os.isatty(fd)}
+        return not terminals or tty in terminals
+
+    def foreign_server(self):
+        """Whether TMUX names a running tmux server other than this one."""
+        value = os.environ.get('TMUX')
+        if not value:
+            return False
+        path = value.rsplit(',', 2)[0]
+        ours = self.run('display-message', '-p', '#{socket_path}', check=False)
+        if ours.returncode == 0 and ours.stdout.strip() == path:
+            return False
+        return subprocess.run([self.executable, '-S', path, 'list-sessions'], env=self.env,
+                              capture_output=True).returncode == 0
 
     def current(self):
         if not self.inside() or not os.environ.get('TMUX_PANE'):
@@ -282,10 +304,14 @@ def main(argv=None):
             if not args.detach:
                 if not sys.stdin.isatty() or not sys.stdout.isatty():
                     raise EasyMuxError('Open easymux in an interactive terminal, or use --detach.')
-                if os.environ.get('TMUX') and not tmux.inside():
-                    raise EasyMuxError('Detach from your other tmux server first (Ctrl-b d), then run easymux.')
                 if not tmux.inside():
+                    if tmux.foreign_server():
+                        raise EasyMuxError('Detach from your other tmux server first (Ctrl-b d), '
+                                           'then run easymux.')
+                    # Any TMUX left here is stale or inherited, and would make tmux refuse to attach.
                     attach_env = attachment_environment()
+                    attach_env.pop('TMUX', None)
+                    attach_env.pop('TMUX_PANE', None)
                     tmux.env = attach_env
             if name in sessions:
                 for requested, key in [(args.panes, '@easymux_panes'), (args.agent, '@easymux_agent'),

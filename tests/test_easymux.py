@@ -124,8 +124,8 @@ class Workspaces(unittest.TestCase):
         self.addCleanup(lambda: self.tmux('kill-server', check=False))
 
     def cli(self, *args, check=True):
-        result = subprocess.run([sys.executable, str(CLI), *args], env=self.env,
-                                cwd=self.directory, capture_output=True, text=True, timeout=20)
+        result = subprocess.run([sys.executable, str(CLI), *args], env=self.env, cwd=self.directory,
+                                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20)
         if check:
             self.assertEqual(result.returncode, 0, result.stderr)
         return result
@@ -219,13 +219,55 @@ class Workspaces(unittest.TestCase):
             self.skipTest('Host already has Kitty terminfo')
         self.interactive_mouse_focus_resize_and_detach(term='xterm-kitty')
 
-    def interactive_mouse_focus_resize_and_detach(self, term=None):
+    def test_interactive_attach_ignores_tmux_of_stopped_server(self):
+        self.interactive_mouse_focus_resize_and_detach(
+            TMUX=str(self.directory / 'stopped') + ',1,0', TMUX_PANE='%0')
+
+    def test_interactive_attach_ignores_tmux_inherited_from_another_terminal(self):
+        # An editor launched from an EasyMux pane passes that pane's TMUX to its own terminals.
+        self.cli('--two', '--detach')
+        socket = self.tmux('display-message', '-p', '#{socket_path}').stdout.strip()
+        pane = self.panes('two')[0].split()[0]
+        self.interactive_mouse_focus_resize_and_detach(TMUX=socket + ',1,0', TMUX_PANE=pane)
+
+    def test_interactive_attach_from_another_tmux_server_is_refused(self):
+        import pty
+
+        self.tmux('new-session', '-d', '-s', 'unrelated', socket='other-test')
+        self.addCleanup(lambda: self.tmux('kill-server', socket='other-test', check=False))
+        socket = self.tmux('display-message', '-p', '#{socket_path}', socket='other-test').stdout.strip()
+        child_env = dict(self.env, TMUX=socket + ',1,0', TMUX_PANE='%0')
+        pid, terminal = pty.fork()
+        if pid == 0:
+            os.chdir(self.directory)
+            os.execve(sys.executable, [sys.executable, str(CLI), '--one'], child_env)
+        output = b''
+        try:
+            while select.select([terminal], [], [], 10)[0]:
+                try:
+                    chunk = os.read(terminal, 65536)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                output += chunk
+        finally:
+            if os.waitpid(pid, os.WNOHANG)[0] == 0:
+                os.kill(pid, signal.SIGKILL)
+                os.waitpid(pid, 0)
+            os.close(terminal)
+        self.assertIn(b'Detach from your other tmux server', output)
+        self.assertIn('No EasyMux sessions', self.cli('--list').stdout)
+
+    def interactive_mouse_focus_resize_and_detach(self, term=None, **environment):
         import fcntl
         import pty
         import struct
         import termios
 
-        child_env = dict(self.env, TERM=term) if term else self.env
+        child_env = dict(self.env, **environment)
+        if term:
+            child_env['TERM'] = term
         pid, terminal = pty.fork()
         if pid == 0:
             os.chdir(self.directory)
@@ -258,11 +300,11 @@ class Workspaces(unittest.TestCase):
                               f'\x1b[<0;{x + 3};{y}m'.encode())
             wait_for(lambda: self.panes() != panes)
             os.write(terminal, b'\x02d')
-            wait_for(lambda: self.tmux('list-sessions', '-F', '#{session_attached}').stdout.strip() == '0')
+            wait_for(lambda: set(self.tmux('list-sessions', '-F', '#{session_attached}').stdout.split()) == {'0'})
             self.assertEqual(len(self.panes()), 9)
         finally:
             if os.waitpid(pid, os.WNOHANG)[0] == 0:
-                os.kill(pid, signal.SIGTERM)
+                os.kill(pid, signal.SIGKILL)
                 os.waitpid(pid, 0)
             os.close(terminal)
 
